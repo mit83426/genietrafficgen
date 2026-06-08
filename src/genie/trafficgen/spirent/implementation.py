@@ -815,7 +815,7 @@ class Spirent(TrafficGen):
         select_properties = ['StreamBlock.Name', 'Port.Name', 
                              'StreamBlock.TxFrameCount', 'StreamBlock.RxSigFrameCount',
                              'StreamBlock.DroppedFrameCount','StreamBlock.TxFrameRate', 
-                             'StreamBlock.RxSigFrameRate', 'StreamBlock.DroppedFramePercent']
+                             'StreamBlock.RxSigFrameRate', 'StreamBlock.DroppedFramePercent', 'StreamBlock.FrameLossDuration']
         lst_ports = []
         try:
             ports = self.stc.get('Project1', 'children-port')
@@ -908,7 +908,7 @@ class Spirent(TrafficGen):
         traffic_table.field_names = ["Source/Dest Port Pair", "Traffic Item",
                                     "Tx Frames", "Rx Frames", 
                                     "Frames Delta","Tx Frame Rate", 
-                                    "Rx Frame Rate", "Loss %", "Outage (seconds)"]
+                                    "Rx Frame Rate", "Loss %", "Dropped Frame Duration (Micro seconds)", "Outage (seconds)"]
 
         result_view_data_list = []
         try:
@@ -949,7 +949,23 @@ class Spirent(TrafficGen):
                     log.warning("Skip invalid data {}".format(raw_data))
                     continue
 
-                del raw_data[-2:]
+                del raw_data[-5:]
+                tx_frames = int(raw_data[2])
+                rx_frames = max(0, int(raw_data[3]))
+                if tx_frames > 0 and rx_frames > 0:
+                    # Normal case
+                    loss_percent = max(0.0, ((tx_frames - rx_frames) / tx_frames) * 100)
+                elif tx_frames > 0 and rx_frames == 0:
+                    # Traffic sent but nothing received — 100% loss
+                    log.warning(f"Stream '{stream_name}': rx_frames is 0, no traffic received")
+                    loss_percent = 100.0
+                elif tx_frames == 0 and rx_frames == 0:
+                    # No traffic sent or received - stream idle
+                    log.warning(f"Stream '{stream_name}': tx_frames and rx_frames is 0, no traffic sent or received")
+                    loss_percent = 0.0
+                else:
+                    # tx=0 but rx>0 — data integrity issue
+					raise GenieTgnError(f"Stream '{stream_name}': rx_frames={rx_frames} but tx_frames=0, data error!")
 
                 stream_name = raw_data[0]
 
@@ -963,7 +979,7 @@ class Spirent(TrafficGen):
                 except ZeroDivisionError:
                     outage = 0.0
                 raw_data.append(str(outage))
-
+                raw_data[7] = str(round(float(loss_percent), 4))
                 data_list += raw_data[2:]
 
                 traffic_table.add_row(data_list)
@@ -1674,3 +1690,68 @@ class Spirent(TrafficGen):
             log.warning("Layer2 bit rate for '{}' is inaccurate because the load unit is not layer2 bits per second.".format(traffic_stream))
 
         return load
+
+    @BaseConnection.locked
+    @isconnected
+    def start_traffic_port(self, port_list, wait_time=15):
+        """Start traffic on specific ports.
+        Args:
+            port_list: Single port name (str) or list of port names.
+            wait_time: Seconds to wait after starting traffic. Defaults to 15.
+        Raises:
+            GenieTgnError: If any port handle cannot be resolved.
+        """
+        port_handles = self._get_port_handles(port_list)
+        if not port_handles:
+            raise GenieTgnError(f"Unable to resolve port handles for: {port_list}")
+
+        log.info(banner("Starting traffic on the ports '{}'".format(port_list)))
+        self.stc.perform('GeneratorStart', GeneratorList=' '.join(port_handles))
+        time.sleep(wait_time)
+
+    @BaseConnection.locked
+    @isconnected
+    def stop_traffic_port(self, port_list, wait_time=15):
+        """Stop traffic on specific ports.
+        Args:
+            port_list: Single port name (str) or list of port names.
+            wait_time: Seconds to wait after starting traffic. Defaults to 15.
+        Raises:
+            GenieTgnError: If any port handle cannot be resolved.
+        """
+        port_handles = self._get_port_handles(port_list)
+        if not port_handles:
+            raise GenieTgnError(f"Unable to resolve port handles for: {port_list}")
+
+        log.info(banner("Stopping traffic on the ports '{}'".format(port_list)))
+        self.stc.perform('GeneratorStop', GeneratorList=' '.join(port_handles))
+        time.sleep(wait_time)
+
+    @BaseConnection.locked
+    @isconnected
+    def _get_port_handles(self, port_list):
+        """Internal API to get port handle for all or specific ports
+        Args:
+            port_list: Single port name (str) or list of port names.
+        """
+        if isinstance(port_list, str):
+            port_list = [port_list]
+
+        if self._stc_version >= "5.51":
+            map_port_name_handle = self.stc.perform("GetObjects", ClassName="port", Propertylist=["name"])['PropertyValues']
+            dict_name_to_port = json.loads(map_port_name_handle)
+            # Build a reverse lookup: name -> key
+            name_to_port = {val['name']: key for key, val in dict_name_to_port.items()}
+            # Collect port handles
+            port_handles = [name_to_port[port] for port in port_list if port in name_to_port]
+        else:
+            # if stc version is lower than 5.51
+            port_handles = []
+            all_port_handles = self.stc.get('project1', 'children-port').split()
+            for each in port_list:
+                for port in all_port_handles:
+                    if self.stc.get(port, "Name") == each:
+                        port_handles.append(port)
+                        break
+
+        return port_handles
